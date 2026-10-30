@@ -17,6 +17,8 @@ pytest, which is exactly why this lives here rather than in a fixture.
 import sys
 import types
 
+import pytest
+
 
 def _stub(name: str, **attrs) -> None:
     """Register a fake module, but never shadow a real installation."""
@@ -62,3 +64,27 @@ _stub("paddleocr", PaddleOCR=_Unavailable)
 _stub("unstructured")
 _stub("unstructured.partition")
 _stub("unstructured.partition.auto", partition=_Unavailable())
+
+
+@pytest.fixture(autouse=True)
+def _fresh_process_caches(monkeypatch):
+    """The in-process (L1) cache and the verified-collection set are
+    process-global by design -- a hit must survive across requests. Across
+    TESTS that same persistence would let one test's cached answer or
+    verified collection leak into the next, so both are emptied around each
+    one, and the shared (L2) store is switched off: a suite run inside the
+    dev container would otherwise read and WRITE fake test answers in the
+    same store the running app serves from. Imported lazily: a test file
+    that never touches the app (the Redis boundary scan) must not pull
+    settings in just for this fixture."""
+    try:
+        from app.infrastructure import cache, vector_store
+    except Exception:  # noqa: BLE001 -- no app env in this test; nothing to clear
+        yield
+        return
+    monkeypatch.setattr(cache.settings, "upstash_redis_rest_url", "")
+    cache.clear_memory()
+    vector_store.forget_verified()
+    yield
+    cache.clear_memory()
+    vector_store.forget_verified()

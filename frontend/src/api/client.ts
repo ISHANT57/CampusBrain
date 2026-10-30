@@ -52,7 +52,11 @@ export type ChatTurn = { role: "user" | "assistant"; content: string };
 export type ChatStreamEvent =
   | { type: "retrieved"; documents: RetrievedDocument[] }
   | { type: "delta"; text: string }
-  | { type: "done"; answer: string; citations: Citation[]; grounding?: Grounding };
+  | { type: "done"; answer: string; citations: Citation[]; grounding?: Grounding }
+  // The backend hit a failure after the stream had already started (the
+  // answer provider rejected the call). Headers were sent, so it can't be
+  // an HTTP status any more -- it's a frame, and the stream ends after it.
+  | { type: "error"; detail: string };
 
 // SSE-over-fetch, not EventSource: EventSource is GET-only with no request
 // body, and the question + conversation history have to travel in a POST

@@ -155,6 +155,12 @@ export function useChat(orgSlug: string) {
           } else if (event.type === 'delta') {
             acc += event.text
             patch(localId, replyId, { phase: 'revealing', content: acc })
+          } else if (event.type === 'error') {
+            // Named failure from the backend, mid-stream. Shown as the error
+            // it is; gotDone stays false but the generic "interrupted" text
+            // below must not overwrite the specific reason.
+            gotDone = true
+            patch(localId, replyId, { phase: 'error', content: event.detail })
           } else {
             // "done" carries the RENUMBERED answer, which is not the same
             // string as `acc`: markers in the raw stream ([3]) can renumber

@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from app.core import metrics
 from app.core.config import settings
 from app.core.observability import request_id_var
+from app.infrastructure import cache
 from app.infrastructure.llm.provider import get_llm_provider
 from app.infrastructure.usage import TokenUsage
 from app.services import eval_service, usage_service
@@ -130,6 +131,72 @@ def _retrieved_documents(hits: list[dict]) -> list[dict]:
     return list(grouped.values())
 
 
+# ---- answer cache -----------------------------------------------------------
+#
+# A first-turn question is answered once and then served from cache (L1 in
+# this process, L2 shared) until the org's corpus changes, the prompt
+# changes, the model changes, or the entry ages out. Follow-ups carry
+# history and are never cached: "what about semester 5?" means something
+# different under every conversation that precedes it.
+#
+# The cached payload is exactly what answer_question returns plus the
+# "retrieved" document list stream_answer emits, so a hit replays the same
+# response the live pipeline produced -- not an approximation of it.
+
+
+def _normalize_question(question: str) -> str:
+    # Case and whitespace don't change what's being asked; "What are the
+    # fees?" and "what are the fees" should share an entry.
+    return " ".join(question.lower().split())
+
+
+def _cache_scope(org_id: int, question: str, top_k: int, history: list[dict] | None) -> tuple | None:
+    """Key parts for a cacheable question, or None when this one isn't."""
+    if history or not settings.response_cache_enabled:
+        return None
+    return (
+        org_id,
+        _normalize_question(question),
+        top_k,
+        cache.corpus_version(org_id),
+        PROMPT_VERSION,
+        settings.gemini_llm_model,
+    )
+
+
+def cached_answer(org_id: int, question: str, top_k: int = 5, history: list[dict] | None = None) -> dict | None:
+    """The cached payload for this question, if any. Public so the cache
+    warmer can skip questions already answered without re-running them."""
+    scope = _cache_scope(org_id, question, top_k, history)
+    return cache.get_answer(*scope) if scope else None
+
+
+def _store_answer(scope: tuple | None, payload: dict) -> None:
+    if scope:
+        cache.set_answer(*scope, payload)
+
+
+def _log_cache_hit(org_id: int, question: str, payload: dict) -> None:
+    refused = payload["grounding"]["refused"]
+    metrics.incr("rag.answers")
+    metrics.incr("rag.cache_hit")
+    if refused:
+        metrics.incr("rag.refused")
+    metrics.incr("rag.citations", len(payload["citations"]))
+    # No eval trace and no usage row: nothing was retrieved or generated.
+    # The log line is the record that this question was asked and served.
+    logger.info("answered from cache", extra={"event": {
+        "event": "rag_answer_cached",
+        "org_id": org_id,
+        "question": question,
+        "question_len": len(question),
+        "refused": refused,
+        "citation_count": len(payload["citations"]),
+        "prompt_version": PROMPT_VERSION,
+        "llm_model": settings.gemini_llm_model,
+    }})
+
+
 def _log_answer(
     org_id: int, question: str, history: list[dict] | None, hits: list[dict],
     best_semantic: float, refused: bool, citations: list[dict],
@@ -244,22 +311,35 @@ def _retrieve(
     return hits, best_semantic, refused, retrieval_ms, retrieval_query
 
 
+def _refusal_payload(hits: list[dict], best_semantic: float) -> dict:
+    # Grounding is returned on the refusal path too: "we found nothing above
+    # 0.35" is itself a measured, useful statement, and suppressing it here
+    # would make a refusal indistinguishable from a backend that simply
+    # doesn't report grounding yet.
+    return {
+        "answer": NO_EVIDENCE_RESPONSE,
+        "citations": [],
+        "grounding": _grounding(hits, [], best_semantic, True),
+        "retrieved": [],
+    }
+
+
 def answer_question(
     db: Session, org_id: int, question: str, top_k: int = 5, history: list[dict] | None = None
 ) -> dict:
+    scope = _cache_scope(org_id, question, top_k, history)
+    cached = cache.get_answer(*scope) if scope else None
+    if cached is not None:
+        _log_cache_hit(org_id, question, cached)
+        return {"answer": cached["answer"], "citations": cached["citations"], "grounding": cached["grounding"]}
+
     hits, best_semantic, refused, retrieval_ms, retrieval_query = _retrieve(db, org_id, question, top_k, history)
     if refused:
         _log_answer(org_id, question, history, hits, best_semantic, True, [], retrieval_ms, 0.0,
                     retrieval_query=retrieval_query, answer_text=NO_EVIDENCE_RESPONSE)
-        # Grounding is returned on the refusal path too: "we found nothing above
-        # 0.35" is itself a measured, useful statement, and suppressing it here
-        # would make a refusal indistinguishable from a backend that simply
-        # doesn't report grounding yet.
-        return {
-            "answer": NO_EVIDENCE_RESPONSE,
-            "citations": [],
-            "grounding": _grounding(hits, [], best_semantic, True),
-        }
+        payload = _refusal_payload(hits, best_semantic)
+        _store_answer(scope, payload)
+        return {"answer": payload["answer"], "citations": [], "grounding": payload["grounding"]}
 
     # Sanitize retrieved text before it ever enters the prompt (M40).
     sanitized_hits = [{**hit, "text": sanitize_context(hit["text"])} for hit in hits]
@@ -276,11 +356,14 @@ def answer_question(
     answer, citations = keep_cited_sources(result.text, sanitized_hits)
     _log_answer(org_id, question, history, hits, best_semantic, False, citations, retrieval_ms, llm_ms,
                 usage=result.usage, retrieval_query=retrieval_query, answer_text=answer)
-    return {
+    grounding = _grounding(hits, citations, best_semantic, False)
+    _store_answer(scope, {
         "answer": answer,
         "citations": citations,
-        "grounding": _grounding(hits, citations, best_semantic, False),
-    }
+        "grounding": grounding,
+        "retrieved": _retrieved_documents(hits),
+    })
+    return {"answer": answer, "citations": citations, "grounding": grounding}
 
 
 def stream_answer(
@@ -303,7 +386,26 @@ def stream_answer(
     that ignores every delta and reads only the final "done" event gets an
     identical result to the non-streaming endpoint -- streaming changes the
     transport, not the contract.
+
+    A cache hit honours the same contract in three events: "retrieved" (when
+    the cached answer had any), one "delta" carrying the whole answer, and
+    "done". The client's typing UI simply gets everything at once.
     """
+    scope = _cache_scope(org_id, question, top_k, history)
+    cached = cache.get_answer(*scope) if scope else None
+    if cached is not None:
+        _log_cache_hit(org_id, question, cached)
+        if cached.get("retrieved"):
+            yield {"type": "retrieved", "documents": cached["retrieved"]}
+        yield {"type": "delta", "text": cached["answer"]}
+        yield {
+            "type": "done",
+            "answer": cached["answer"],
+            "citations": cached["citations"],
+            "grounding": cached["grounding"],
+        }
+        return
+
     hits, best_semantic, refused, retrieval_ms, retrieval_query = _retrieve(db, org_id, question, top_k, history)
     if refused:
         # No "retrieved" event on the refusal path, deliberately. A refusal
@@ -311,15 +413,17 @@ def stream_answer(
         # documents alongside "I don't have information on that" invites the
         # reader to go read them as if they were relevant. The whole meaning of
         # the refusal is that they are not.
+        payload = _refusal_payload(hits, best_semantic)
         yield {"type": "delta", "text": NO_EVIDENCE_RESPONSE}
         yield {
             "type": "done",
             "answer": NO_EVIDENCE_RESPONSE,
             "citations": [],
-            "grounding": _grounding(hits, [], best_semantic, True),
+            "grounding": payload["grounding"],
         }
         _log_answer(org_id, question, history, hits, best_semantic, True, [], retrieval_ms, 0.0,
                     retrieval_query=retrieval_query, answer_text=NO_EVIDENCE_RESPONSE)
+        _store_answer(scope, payload)
         return
 
     sanitized_hits = [{**hit, "text": sanitize_context(hit["text"])} for hit in hits]
@@ -341,7 +445,8 @@ def stream_answer(
         # retrieval but before the first token skipped the handler below and
         # was never logged at all. Caught by
         # test_a_client_disconnecting_before_generation_is_still_logged.
-        yield {"type": "retrieved", "documents": _retrieved_documents(hits)}
+        retrieved = _retrieved_documents(hits)
+        yield {"type": "retrieved", "documents": retrieved}
         # Re-stamped after that yield: a generator suspended at a yield resumes
         # only once the client has read the frame, so leaving t1 above it folds
         # SSE flush time into llm_ms and ttft_ms -- inflating two latency
@@ -358,14 +463,21 @@ def stream_answer(
             yield {"type": "delta", "text": chunk.text}
         llm_ms = (time.perf_counter() - t1) * 1000
         answer, citations = keep_cited_sources("".join(chunks), sanitized_hits)
+        grounding = _grounding(hits, citations, best_semantic, False)
         yield {
             "type": "done",
             "answer": answer,
             "citations": citations,
-            "grounding": _grounding(hits, citations, best_semantic, False),
+            "grounding": grounding,
         }
         _log_answer(org_id, question, history, hits, best_semantic, False, citations, retrieval_ms, llm_ms, ttft_ms,
                     usage, retrieval_query=retrieval_query, answer_text=answer)
+        # Only a COMPLETE answer is cached -- the GeneratorExit path below
+        # holds a partial one, and a partial answer served instantly to the
+        # next visitor would look like the model's final word.
+        _store_answer(scope, {
+            "answer": answer, "citations": citations, "grounding": grounding, "retrieved": retrieved,
+        })
     except GeneratorExit:
         # The client disconnected mid-stream (closed tab, StreamingResponse
         # torn down early) -- without this, an abandoned answer just vanishes

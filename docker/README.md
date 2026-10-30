@@ -11,24 +11,30 @@ docker compose -f docker/docker-compose.yml --env-file .env up -d --build
 
 ## Services & ports
 
-| Service  | Port        | Purpose               |
-|----------|-------------|------------------------|
-| postgres | 5432        | Relational DB          |
-| backend  | 8000        | FastAPI (`/health`)    |
-| frontend | 5173        | Vite dev server        |
-| qdrant   | 6333        | Vector DB              |
+| Service    | Port        | Purpose                                  |
+|------------|-------------|------------------------------------------|
+| postgres   | 5432        | Relational DB                            |
+| qdrant     | 6333        | Vector DB                                |
+| minio      | 9000 / 9001 | Local S3 (API / console) for dev uploads |
+| redis      | —           | Shared cache store (internal only)       |
+| redis-http | 8079        | Upstash-compatible REST front for redis  |
+| backend    | 8000        | FastAPI (`/health`, `/health/ready`)     |
+| frontend   | 5173        | Vite dev server                          |
 
-Object storage has no local dev container either — dev uses Supabase Storage
-the same as production, via `STORAGE_*` in `.env` (see `.env.example`).
-Everything is free-tier: a Supabase project costs nothing to create.
+`minio-init` is a one-shot container that creates the `documents` bucket and
+exits; `backend` waits for it, for Postgres's healthcheck, and runs
+`alembic upgrade head` before serving.
 
-No separate worker or cache service: document processing runs as a FastAPI
-`BackgroundTask` inside `backend` (see `backend/app/services/document_processing_service.py`),
-and the LLM (OpenRouter) and embeddings (Gemini, see `backend/MIGRATION.md`) are
-both hosted APIs rather than self-hosted arq/Redis/Ollama. This is a deliberate
-change from the original M5 stack, made so the whole thing fits Render's free
-tier — see `backend/MIGRATION.md` for the full reasoning and what to check if
-you're diagnosing something that behaves differently than before.
+Object storage in dev is the MinIO container (credentials are the `STORAGE_*`
+values in `.env`); production points the same `STORAGE_*` variables at
+Supabase Storage's S3 API instead. The cache is Redis behind an
+Upstash-protocol REST proxy in dev and Upstash itself in production, so
+`backend/app/infrastructure/cache.py` runs identical code in both.
+
+No separate worker: document processing runs as an in-process job-queue
+worker inside `backend` (see `backend/app/services/ingestion_queue.py`), and
+the LLM and embeddings (Gemini) are hosted APIs rather than self-hosted
+Ollama. See `backend/MIGRATION.md` for the reasoning.
 
 ---
 

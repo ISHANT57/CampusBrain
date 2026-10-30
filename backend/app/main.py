@@ -17,6 +17,7 @@ from slowapi.errors import RateLimitExceeded
 
 from app.api.v1.audit import router as audit_router
 from app.api.v1.auth import router as auth_router
+from app.api.v1.cache import router as cache_router
 from app.api.v1.chat import router as chat_router
 from app.api.v1.documents import router as documents_router
 from app.api.v1.evaluation import router as evaluation_router
@@ -28,7 +29,7 @@ from app.core.dependencies import SearchPrincipal, require_search_access
 from app.core.observability import configure_logging, request_id_var, tenant_id_var, user_id_var
 from app.core.rate_limit import limiter
 from app.infrastructure import storage, vector_store
-from app.services import ingestion_queue
+from app.services import cache_warmer, ingestion_queue
 
 configure_logging()
 
@@ -41,6 +42,11 @@ async def lifespan(_app: FastAPI):
     # so a graceful restart never looks like the crash the job queue exists
     # to survive in the first place.
     worker_task = asyncio.create_task(ingestion_queue.run_worker_loop())
+    # Seed the answer cache with the questions a first visitor clicks
+    # (services/cache_warmer.py). A daemon thread with a short delay: boot
+    # finishes and /health answers first, and shutdown never waits on it.
+    if settings.cache_warm_on_startup:
+        cache_warmer.start_background_warm()
     try:
         yield
     finally:
@@ -61,6 +67,7 @@ app.include_router(chat_router, prefix="/api/v1")
 app.include_router(audit_router, prefix="/api/v1")
 app.include_router(usage_router, prefix="/api/v1")
 app.include_router(evaluation_router, prefix="/api/v1")
+app.include_router(cache_router, prefix="/api/v1")
 
 
 @app.middleware("http")

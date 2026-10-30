@@ -52,5 +52,5 @@ def test_cache_module_is_fail_open_not_a_dependency(monkeypatch):
     from app.infrastructure import cache
 
     monkeypatch.setattr(cache.settings, "upstash_redis_rest_url", "https://x.upstash.io")
-    monkeypatch.setattr(cache.httpx, "post", lambda *a, **k: (_ for _ in ()).throw(ConnectionError("down")))
+    monkeypatch.setattr(cache, "_post", lambda *a, **k: (_ for _ in ()).throw(ConnectionError("down")))
     assert cache.get_embedding("ns", "anything") is None  # never raises

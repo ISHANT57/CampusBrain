@@ -1,8 +1,7 @@
 import logging
 
-import httpx
-
 from app.core.config import settings
+from app.infrastructure.retry import http_client
 
 # API contract confirmed against a live call with a real key (2026):
 #   POST https://api.jina.ai/v1/rerank
@@ -19,6 +18,11 @@ _ENDPOINT = "https://api.jina.ai/v1/rerank"
 # retrieval and before the LLM call, so a slow reranker is worse than no
 # reranker — the fused order it would have replaced is already decent.
 _TIMEOUT = 8.0
+
+
+def _post(url: str, **kwargs):
+    # Pooled client (keep-alive to api.jina.ai); the seam tests replace.
+    return http_client.post(url, **kwargs)
 
 
 def rerank(query: str, texts: list[str]) -> list[float] | None:
@@ -39,7 +43,7 @@ def rerank(query: str, texts: list[str]) -> list[float] | None:
         return None
 
     try:
-        response = httpx.post(
+        response = _post(
             _ENDPOINT,
             headers={"Authorization": f"Bearer {settings.jina_api_key}"},
             json={

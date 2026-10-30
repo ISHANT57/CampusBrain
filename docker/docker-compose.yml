@@ -13,10 +13,78 @@ services:
       timeout: 5s
       retries: 5
 
+  qdrant:
+    image: qdrant/qdrant:latest
+    ports:
+      - "${QDRANT_PORT:-6333}:6333"
+    volumes:
+      - qdrant_data:/qdrant/storage
+
+  # Local S3 for the dev stack, so booting needs no Supabase project. The
+  # backend talks to it through the same boto3 client it uses for Supabase
+  # in production; only STORAGE_* in .env differs.
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${STORAGE_ACCESS_KEY:-campusbrain}
+      MINIO_ROOT_PASSWORD: ${STORAGE_SECRET_KEY:-campusbrain_dev_secret}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "mc ready local || curl -sf http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # One-shot: creates the bucket the backend expects, then exits 0.
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 ${STORAGE_ACCESS_KEY:-campusbrain} ${STORAGE_SECRET_KEY:-campusbrain_dev_secret} &&
+      mc mb --ignore-existing local/${STORAGE_BUCKET_NAME:-documents} &&
+      echo 'bucket ready'
+      "
+
+  # Shared (L2) cache for embeddings, retrieval results and answers. LRU-bounded
+  # and persisted, so warmed answers survive a `compose restart`.
+  redis:
+    image: redis:7-alpine
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru --save 60 1
+    volumes:
+      - redis_data:/data
+
+  # Speaks Upstash's REST protocol in front of the redis container, so the
+  # backend's cache code is byte-for-byte the same in dev and in production
+  # (where UPSTASH_REDIS_REST_URL points at Upstash itself).
+  redis-http:
+    image: hiett/serverless-redis-http:latest
+    environment:
+      SRH_MODE: env
+      SRH_TOKEN: ${UPSTASH_REDIS_REST_TOKEN:-dev_cache_token}
+      SRH_CONNECTION_STRING: redis://redis:6379
+    depends_on:
+      - redis
+    ports:
+      - "8079:80"
+
   backend:
     build: ../backend
     env_file:
       - ../.env
+    # Migrations on every boot, before serving: idempotent, and the one thing
+    # a fresh clone used to forget (the API then 500'd on every request
+    # against an empty database). --reload for the bind-mounted dev loop.
+    command: >
+      sh -c "alembic upgrade head &&
+             uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
     ports:
       - "8000:8000"
     volumes:
@@ -29,9 +97,21 @@ services:
       #   docker compose exec backend python /tools/ingest.py /resources
       - ../tools:/tools:ro
       - ../resources:/resources:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
     depends_on:
       postgres:
         condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+      qdrant:
+        condition: service_started
+      redis-http:
+        condition: service_started
 
   frontend:
     build: ../frontend
@@ -52,14 +132,9 @@ services:
     depends_on:
       - backend
 
-  qdrant:
-    image: qdrant/qdrant:latest
-    ports:
-      - "${QDRANT_PORT:-6333}:6333"
-    volumes:
-      - qdrant_data:/qdrant/storage
-
 volumes:
   postgres_data:
   qdrant_data:
+  minio_data:
+  redis_data:
   paddleocr_models:

@@ -6,7 +6,7 @@ import httpx
 
 from app.core.config import settings
 from app.infrastructure.llm.base import GenerationResult, StreamChunk
-from app.infrastructure.retry import RETRYABLE_STATUS, backoff, post_with_retry
+from app.infrastructure.retry import RETRYABLE_STATUS, backoff, http_client, post_with_retry
 from app.infrastructure.usage import TokenUsage
 
 # Same key and same REST style as embeddings/gemini_provider.py — one httpx
@@ -21,6 +21,13 @@ _ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:gen
 # plus alt=sse so the wire format is Server-Sent Events: repeated
 # "data: {json}\n\n" lines, each one a partial GenerateContentResponse.
 _STREAM_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent"
+
+
+def _stream(method: str, url: str, **kwargs):
+    # Pooled client (retry.http_client) so the TLS handshake to googleapis.com
+    # is paid once per connection, not once per question; the seam tests
+    # replace to fake the SSE body.
+    return http_client.stream(method, url, **kwargs)
 
 
 def _extract_usage(payload: dict) -> TokenUsage | None:
@@ -108,7 +115,7 @@ class GeminiProvider:
         max_attempts = 2
         for attempt in range(max_attempts):
             try:
-                with httpx.stream(
+                with _stream(
                     "POST",
                     _STREAM_ENDPOINT.format(model=settings.gemini_llm_model),
                     headers={"x-goog-api-key": settings.gemini_api_key},

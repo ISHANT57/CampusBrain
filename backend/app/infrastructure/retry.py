@@ -1,4 +1,4 @@
-"""Shared retry helper for outbound Gemini calls.
+"""Shared retry helper and HTTP client for outbound Gemini/Jina calls.
 
 INC-002, encoded: a 429 means one of two different things -- "slow down"
 (retryable) or "come back tomorrow" (a daily quota; no backoff schedule fixes
@@ -11,6 +11,12 @@ exhaustion still fails fast instead of amplifying the outage.
 4xx other than 429 is never retried: a bad request or a bad key doesn't get
 fixed by trying again, and retrying it only adds latency to a failure that
 was already final.
+
+One process-wide httpx.Client, not httpx.post: the module-level helper opens
+a new connection per call, which against googleapis.com means a fresh TCP +
+TLS handshake (~100-300ms) on EVERY embedding and generation call. A pooled
+client keeps those connections alive between requests, so the second call
+onward pays only the round trip.
 """
 
 import logging
@@ -27,6 +33,20 @@ logger = logging.getLogger("retry")
 # no single body to retry once bytes have started arriving).
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 
+# Default timeout is a ceiling only; every caller passes its own per request.
+# Keep-alive sized for one uvicorn worker's threadpool: a handful of chats and
+# the ingestion worker's embedding loop in flight at once.
+http_client = httpx.Client(
+    timeout=60.0,
+    limits=httpx.Limits(max_keepalive_connections=20, max_connections=50, keepalive_expiry=60.0),
+)
+
+
+def _post(url: str, **kwargs) -> httpx.Response:
+    # The one seam tests replace; everything outbound-and-blocking goes
+    # through here so it shares the pooled client above.
+    return http_client.post(url, **kwargs)
+
 
 def backoff(attempt: int) -> float:
     base = 1.0 * (2**attempt)  # 1s, 2s, 4s
@@ -34,14 +54,14 @@ def backoff(attempt: int) -> float:
 
 
 def post_with_retry(url: str, *, max_attempts: int = 3, **kwargs) -> httpx.Response:
-    """httpx.post with retry on 5xx / 429 / connection errors and timeouts.
+    """POST with retry on 5xx / 429 / connection errors and timeouts.
 
     Anything else (a 4xx, a malformed request) raises immediately via
     response.raise_for_status() on the final or only attempt.
     """
     for attempt in range(max_attempts):
         try:
-            response = httpx.post(url, **kwargs)
+            response = _post(url, **kwargs)
         except (httpx.TimeoutException, httpx.ConnectError):
             if attempt == max_attempts - 1:
                 raise

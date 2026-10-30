@@ -1,4 +1,5 @@
 import re
+from concurrent.futures import ThreadPoolExecutor
 
 from sqlalchemy import text as sql_text
 from sqlalchemy.orm import Session
@@ -17,6 +18,13 @@ RRF_K = 60
 # widens the net the cross-encoder can rescue a buried chunk from, at a linear
 # cost in rerank tokens — 20 chunks is roughly 5k tokens per question.
 RERANK_CANDIDATES = 20
+
+# The semantic arm (an HTTPS embedding call plus a Qdrant round trip) runs on
+# this pool while the keyword arm runs on the CALLING thread, against the
+# caller's own Session. The split is deliberate: SQLAlchemy sessions are not
+# thread-safe, so the DB work never leaves the thread that owns the session,
+# and the two arms -- which share nothing -- overlap instead of queueing.
+_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="retrieval")
 
 
 def _embed_query(query: str) -> list[float]:
@@ -104,15 +112,21 @@ def _discriminating_terms(db: Session, org_id: int, terms: list[str]) -> list[st
     "what do students study", dropping them all would leave no query at all,
     and the old behaviour is the right answer there.
     """
+    # The org's total chunk count is computed ONCE in the CTE, not once per
+    # term as a correlated subquery: on a 10-word question that was 10
+    # identical full-table counts per request.
     rows = db.execute(
         sql_text(
             """
+            WITH corpus AS (
+                SELECT count(*) AS total FROM chunks WHERE org_id = :org_id
+            )
             SELECT t.term,
                    (SELECT count(*) FROM chunks c
                      WHERE c.org_id = :org_id
                        AND c.search_vector @@ plainto_tsquery('english', t.term)) AS ndoc,
-                   (SELECT count(*) FROM chunks c WHERE c.org_id = :org_id) AS total
-            FROM unnest(CAST(:terms AS text[])) AS t(term)
+                   corpus.total AS total
+            FROM unnest(CAST(:terms AS text[])) AS t(term), corpus
             """
         ),
         {"terms": terms, "org_id": org_id},
@@ -162,26 +176,7 @@ def keyword_search(db: Session, org_id: int, query: str, top_k: int = 5) -> list
     ]
 
 
-def hybrid_search(db: Session, org_id: int, query: str, top_k: int = 5) -> list[dict]:
-    """Reciprocal Rank Fusion of semantic + keyword results, then a rerank.
-
-    RRF fuses on *rank position*, not raw score — deliberate, because cosine
-    similarity (0-1) and ts_rank (unbounded) aren't comparable numbers. Each
-    list contributes 1/(K + rank) per chunk, so agreeing on a chunk beats
-    ranking it first in only one list.
-
-    Fusion decides which chunks are candidates; the reranker decides which of
-    them actually answer the question. Both retrieval arms rank on evidence
-    that is individually weak — embedding similarity is nearly flat across
-    this corpus, and ts_rank has no IDF — whereas a cross-encoder reads the
-    question and the chunk together. When no reranker is configured or the
-    call fails, the fused order stands and behaviour is unchanged.
-    """
-    # Over-fetch from each source so fusion has candidates to work with.
-    fetch = max(top_k * 4, 20)
-    semantic = semantic_search(org_id, query, fetch)
-    keyword = keyword_search(db, org_id, query, fetch)
-
+def _fuse_and_rerank(query: str, semantic: list[dict], keyword: list[dict], top_k: int) -> list[dict]:
     fused: dict[int, dict] = {}
     for source, ranked_list in (("semantic", semantic), ("keyword", keyword)):
         for rank, hit in enumerate(ranked_list, start=1):
@@ -207,3 +202,41 @@ def hybrid_search(db: Session, org_id: int, query: str, top_k: int = 5) -> list[
         hit["rerank_score"] = score
     candidates.sort(key=lambda h: h["rerank_score"], reverse=True)
     return candidates[:top_k]
+
+
+def hybrid_search(db: Session, org_id: int, query: str, top_k: int = 5) -> list[dict]:
+    """Reciprocal Rank Fusion of semantic + keyword results, then a rerank.
+
+    RRF fuses on *rank position*, not raw score — deliberate, because cosine
+    similarity (0-1) and ts_rank (unbounded) aren't comparable numbers. Each
+    list contributes 1/(K + rank) per chunk, so agreeing on a chunk beats
+    ranking it first in only one list.
+
+    Fusion decides which chunks are candidates; the reranker decides which of
+    them actually answer the question. Both retrieval arms rank on evidence
+    that is individually weak — embedding similarity is nearly flat across
+    this corpus, and ts_rank has no IDF — whereas a cross-encoder reads the
+    question and the chunk together. When no reranker is configured or the
+    call fails, the fused order stands and behaviour is unchanged.
+
+    The whole result is cached per (org, query, top_k, corpus version): a
+    repeated query skips the embedding call, Qdrant, the two Postgres
+    full-text queries and the reranker together, and any write to the org's
+    corpus bumps the version so nothing stale is ever served.
+    """
+    version = cache.corpus_version(org_id)
+    cached = cache.get_retrieval(org_id, query, top_k, version)
+    if cached is not None:
+        return cached
+
+    # Over-fetch from each source so fusion has candidates to work with.
+    fetch = max(top_k * 4, 20)
+    # Semantic on the pool, keyword here -- see _pool's comment for why the
+    # DB arm must stay on this thread.
+    semantic_future = _pool.submit(semantic_search, org_id, query, fetch)
+    keyword = keyword_search(db, org_id, query, fetch)
+    semantic = semantic_future.result()
+
+    hits = _fuse_and_rerank(query, semantic, keyword, top_k)
+    cache.set_retrieval(org_id, query, top_k, version, hits)
+    return hits

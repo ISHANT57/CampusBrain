@@ -1,6 +1,6 @@
 """Query-embedding cache (P1-10 / Tier-1 "Redis Cache").
 
-httpx.post is monkeypatched throughout -- no real Upstash account or network
+The POST seam (cache._post) is monkeypatched throughout -- no real Upstash account or network
 needed to verify the fail-open contract, which is the property that matters
 most: a cache bug must never turn into a chat outage.
 """
@@ -38,7 +38,7 @@ def test_hit_after_set(monkeypatch):
             return httpx.Response(200, json={"result": store.get(cmd[1])}, request=httpx.Request("POST", "https://x"))
         raise AssertionError(cmd)
 
-    monkeypatch.setattr(cache.httpx, "post", fake_post)
+    monkeypatch.setattr(cache, "_post", fake_post)
 
     assert cache.get_embedding("ns", "how many students") is None
     cache.set_embedding("ns", "how many students", [0.1, 0.2, 0.3])
@@ -53,7 +53,7 @@ def test_any_transport_failure_is_a_miss_not_an_exception(monkeypatch):
     """The whole point of this design: a downed or misconfigured cache must
     degrade chat to 'no cache', never to a 500."""
     monkeypatch.setattr(cache.settings, "upstash_redis_rest_url", "https://x.upstash.io")
-    monkeypatch.setattr(cache.httpx, "post", lambda *a, **k: (_ for _ in ()).throw(httpx.ConnectError("down")))
+    monkeypatch.setattr(cache, "_post", lambda *a, **k: (_ for _ in ()).throw(httpx.ConnectError("down")))
 
     assert cache.get_embedding("ns", "anything") is None
     cache.set_embedding("ns", "anything", [1.0])  # must not raise either

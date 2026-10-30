@@ -1,6 +1,6 @@
 """Unit tests for the Jina reranker client.
 
-No network — httpx.post is stubbed:
+No network — the pooled POST seam is stubbed:
     docker compose exec backend pytest tests/test_reranker.py
 
 Two things worth guarding. The API returns results ordered BY SCORE, not by
@@ -39,8 +39,8 @@ def test_scores_are_realigned_to_input_order(monkeypatch):
     """The API ranks best-first; index 1 scoring highest must not put that
     score on text 0."""
     monkeypatch.setattr(
-        reranker.httpx,
-        "post",
+        reranker,
+        "_post",
         stub_post({"results": [
             {"index": 1, "relevance_score": 0.9},
             {"index": 2, "relevance_score": -0.1},
@@ -54,9 +54,7 @@ def test_no_key_configured_disables_reranking(monkeypatch):
     """An unset key must not attempt a call — deploys without one are meant to
     behave exactly as they did before."""
     monkeypatch.setattr(settings, "jina_api_key", "")
-    monkeypatch.setattr(
-        reranker.httpx, "post", stub_post(exc=AssertionError("must not be called"))
-    )
+    monkeypatch.setattr(reranker, "_post", stub_post(exc=AssertionError("must not be called")))
     assert reranker.rerank("q", TEXTS) is None
 
 
@@ -78,15 +76,15 @@ def test_every_failure_degrades_to_none(monkeypatch, kwargs):
     """Timeout, refused connection, expired key, provider outage, changed
     response shape — all mean 'no scores, carry on', never a 500. An exhausted
     free tier on a different provider took this app down once already."""
-    monkeypatch.setattr(reranker.httpx, "post", stub_post(**kwargs))
+    monkeypatch.setattr(reranker, "_post", stub_post(**kwargs))
     assert reranker.rerank("q", TEXTS) is None
 
 
 def test_out_of_range_index_is_ignored(monkeypatch):
     """A malformed index must not IndexError its way into the request path."""
     monkeypatch.setattr(
-        reranker.httpx,
-        "post",
+        reranker,
+        "_post",
         stub_post({"results": [{"index": 99, "relevance_score": 0.5},
                                {"index": 0, "relevance_score": 0.2}]}),
     )

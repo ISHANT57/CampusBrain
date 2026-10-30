@@ -81,7 +81,7 @@ def test_yields_text_pieces_in_order(monkeypatch):
         'data: {"candidates": [{"content": {"parts": [{"text": "world."}]}}]}',
         'data: {"candidates": [{"finishReason": "STOP"}]}',
     ]
-    monkeypatch.setattr(gp.httpx, "stream", lambda *a, **k: _FakeStream(200, lines))
+    monkeypatch.setattr(gp, "_stream", lambda *a, **k: _FakeStream(200, lines))
     chunks = list(gp.GeminiProvider().generate_stream("prompt"))
     assert [c.text for c in chunks] == ["Hello ", "world."]
 
@@ -93,7 +93,7 @@ def test_final_sentinel_chunk_carries_usage_when_present(monkeypatch):
         'data: {"candidates": [{"finishReason": "STOP"}], '
         '"usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 2, "totalTokenCount": 12}}',
     ]
-    monkeypatch.setattr(gp.httpx, "stream", lambda *a, **k: _FakeStream(200, lines))
+    monkeypatch.setattr(gp, "_stream", lambda *a, **k: _FakeStream(200, lines))
     chunks = list(gp.GeminiProvider().generate_stream("prompt"))
     assert [c.text for c in chunks] == ["Hi", ""]
     assert chunks[0].usage is None
@@ -103,14 +103,14 @@ def test_final_sentinel_chunk_carries_usage_when_present(monkeypatch):
 def test_no_usage_metadata_means_no_sentinel_chunk(monkeypatch):
     _no_sleep(monkeypatch)
     lines = ['data: {"candidates": [{"content": {"parts": [{"text": "Hi"}]}}]}']
-    monkeypatch.setattr(gp.httpx, "stream", lambda *a, **k: _FakeStream(200, lines))
+    monkeypatch.setattr(gp, "_stream", lambda *a, **k: _FakeStream(200, lines))
     chunks = list(gp.GeminiProvider().generate_stream("prompt"))
     assert len(chunks) == 1  # no trailing empty-usage sentinel when there's nothing to report
 
 
 def test_empty_stream_raises_instead_of_silently_returning_nothing(monkeypatch):
     _no_sleep(monkeypatch)
-    monkeypatch.setattr(gp.httpx, "stream", lambda *a, **k: _FakeStream(200, []))
+    monkeypatch.setattr(gp, "_stream", lambda *a, **k: _FakeStream(200, []))
     with pytest.raises(RuntimeError):
         list(gp.GeminiProvider().generate_stream("prompt"))
 
@@ -125,7 +125,7 @@ def test_retryable_status_on_first_attempt_is_retried(monkeypatch):
             return _FakeStream(503, [])
         return _FakeStream(200, ['data: {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]}'])
 
-    monkeypatch.setattr(gp.httpx, "stream", fake_stream)
+    monkeypatch.setattr(gp, "_stream", fake_stream)
     chunks = list(gp.GeminiProvider().generate_stream("prompt"))
     assert [c.text for c in chunks] == ["ok"]
     assert attempts["n"] == 2
@@ -135,6 +135,6 @@ def test_client_error_is_not_retried(monkeypatch):
     """A 4xx (other than 429) on the initial response is final, same
     classification as the non-streaming path in retry.py."""
     _no_sleep(monkeypatch)
-    monkeypatch.setattr(gp.httpx, "stream", lambda *a, **k: _FakeStream(404, []))
+    monkeypatch.setattr(gp, "_stream", lambda *a, **k: _FakeStream(404, []))
     with pytest.raises(httpx.HTTPStatusError):
         list(gp.GeminiProvider().generate_stream("prompt"))

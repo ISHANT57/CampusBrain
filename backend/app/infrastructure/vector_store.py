@@ -1,3 +1,5 @@
+import threading
+
 # pyrefly: ignore [missing-import]
 from qdrant_client import QdrantClient
 # pyrefly: ignore [missing-import]
@@ -14,6 +16,15 @@ if settings.qdrant_url:
     _client = QdrantClient(url=settings.qdrant_url, api_key=settings.qdrant_api_key or None)
 else:
     _client = QdrantClient(host=settings.qdrant_host, port=settings.qdrant_internal_port)
+
+# Collections this process has already confirmed exist at the active
+# dimension. ensure_collection used to cost two Qdrant round trips
+# (collection_exists + get_collection) on EVERY semantic search -- a fixed
+# tax on every chat question for a fact that only changes when an operator
+# switches embedding model. Checked once per process per collection instead;
+# delete_collection forgets it so a recreate is re-verified.
+_verified: set[str] = set()
+_verified_lock = threading.Lock()
 
 
 def collection_name(org_id: int) -> str:
@@ -44,22 +55,36 @@ def ensure_collection(org_id: int) -> None:
     affected documents so their chunks get re-embedded and re-upserted.
     """
     name = collection_name(org_id)
+    if name in _verified:
+        return
+
     dim = get_embedding_provider().dimension
 
     if not _client.collection_exists(name):
         _create(name, dim)
-        return
+    else:
+        existing_dim = _client.get_collection(name).config.params.vectors.size
+        if existing_dim != dim:
+            _client.delete_collection(name)
+            _create(name, dim)
 
-    existing_dim = _client.get_collection(name).config.params.vectors.size
-    if existing_dim != dim:
-        _client.delete_collection(name)
-        _create(name, dim)
+    with _verified_lock:
+        _verified.add(name)
 
 
 def delete_collection(org_id: int) -> None:
     name = collection_name(org_id)
+    with _verified_lock:
+        _verified.discard(name)
     if _client.collection_exists(name):
         _client.delete_collection(name)
+
+
+def forget_verified() -> None:
+    """Drop the verified set so every collection is re-checked on next use.
+    For tests, and for an operator who changed collections out of band."""
+    with _verified_lock:
+        _verified.clear()
 
 
 def get_client() -> QdrantClient:

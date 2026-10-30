@@ -1,7 +1,7 @@
 # pyrefly: ignore [missing-import]
 from qdrant_client.models import PointIdsList, PointStruct
 # pyrefly: ignore [missing-import]
-from app.infrastructure import vector_store
+from app.infrastructure import cache, vector_store
 
 # Qdrant caps how much it will accept in one request; a long document can
 # produce thousands of chunks, so deletes go out in batches.
@@ -19,6 +19,12 @@ def upsert_chunks(org_id: int, points: list[dict]) -> None:
     vector_store.get_client().upsert(
         collection_name=vector_store.collection_name(org_id), points=qdrant_points
     )
+    # The corpus changed: every cached retrieval result and answer for this
+    # org is now potentially wrong, so orphan them all (cache.py). Here, at
+    # the vector write, because this and delete_points are the only two
+    # places the searchable corpus is ever mutated -- the API upload path and
+    # tools/ingest.py both end up in these two functions.
+    cache.bump_corpus_version(org_id)
 
 
 def delete_points(org_id: int, point_ids: list[int]) -> None:
@@ -43,3 +49,4 @@ def delete_points(org_id: int, point_ids: list[int]) -> None:
             collection_name=name,
             points_selector=PointIdsList(points=point_ids[i : i + _DELETE_BATCH]),
         )
+    cache.bump_corpus_version(org_id)

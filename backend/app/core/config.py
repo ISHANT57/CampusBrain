@@ -45,11 +45,11 @@ class Settings(BaseSettings):
     # more than one ever needs machine access.
     service_api_key_org_id: int = 1
 
-    # Object storage — Supabase Storage's S3-compatible API in every
-    # environment now (no more self-hosted MinIO container anywhere,
-    # including dev; see backend/MIGRATION.md). storage_endpoint is the full
-    # URL Supabase gives you (includes a path, e.g. .../storage/v1/s3), not
-    # just a host:port — that's *why* this uses boto3 rather than the `minio`
+    # Object storage — any S3-compatible endpoint. Production uses Supabase
+    # Storage's S3 API; the dev compose stack runs a local MinIO container so
+    # nothing external is needed to boot. storage_endpoint is a full URL
+    # (Supabase's includes a path, e.g. .../storage/v1/s3), not just a
+    # host:port — that's *why* this uses boto3 rather than the `minio`
     # package, whose endpoint parameter only accepts a bare hostname.
     storage_endpoint: str
     storage_region: str
@@ -83,6 +83,36 @@ class Settings(BaseSettings):
     qdrant_url: str | None = None
     qdrant_api_key: str = ""
 
+    # Only read when get_llm_provider() returns OpenRouterProvider, which it
+    # no longer does by default — its free tier caps at 50 requests per DAY.
+    openrouter_api_key: str = ""
+    llm_model: str = "openai/gpt-oss-20b:free"
+
+    # Shared (L2) cache -- Upstash Redis's REST API in production, or the dev
+    # stack's redis-http container speaking the same protocol. Unset (the
+    # default) means no shared cache: cache.py treats a missing URL as an
+    # always-miss, never an error, and the in-process L1 cache still works.
+    upstash_redis_rest_url: str = ""
+    upstash_redis_rest_token: str = ""
+
+    # Response caching (cache.py). On by default: a repeated first-turn
+    # question is answered from cache -- no embedding call, no Qdrant, no
+    # Postgres full-text query, no reranker, no LLM. Entries are keyed on the
+    # org's corpus version, so any re-index orphans them immediately; the TTLs
+    # below only bound how long an untouched entry lives. False turns the
+    # retrieval and answer caches off together (the embedding cache stays).
+    response_cache_enabled: bool = True
+    cache_answer_ttl_seconds: int = 24 * 60 * 60
+    cache_retrieval_ttl_seconds: int = 60 * 60
+    # In-process L1 size. Entries are small (an answer with citations is a
+    # few KB) so 4096 is a few MB at most, well inside a 512 MB box.
+    cache_memory_max_entries: int = 4096
+    # Pre-answer the seeded questions (services/cache_warmer.py) in a
+    # background thread a few seconds after boot, so a first visitor's first
+    # click is a cache hit. Off by default: it spends LLM quota on every boot,
+    # which a free-tier deploy that restarts often may not want.
+    cache_warm_on_startup: bool = False
+
     # Reranking. Optional — unset means retrieval behaves exactly as before,
     # ordering purely by Reciprocal Rank Fusion.
     #
@@ -100,19 +130,6 @@ class Settings(BaseSettings):
     # Key: https://jina.ai/reranker (free tier).
     jina_api_key: str = ""
     rerank_model: str = "jina-reranker-v3"
-
-    # Only read when get_llm_provider() returns OpenRouterProvider, which it
-    # no longer does by default — its free tier caps at 50 requests per DAY.
-    openrouter_api_key: str = ""
-    llm_model: str = "openai/gpt-oss-20b:free"
-
-    # Query-embedding cache -- Upstash Redis's free-tier REST API (no TCP
-    # client needed, no self-hosted Redis). Unset (the default) disables the
-    # cache entirely: cache.py treats a missing URL as an always-miss, not an
-    # error, so this feature is fully optional and every existing deploy is
-    # unaffected until both are set.
-    upstash_redis_rest_url: str = ""
-    upstash_redis_rest_token: str = ""
 
     # Comma-separated list, e.g. "https://your-app.vercel.app,http://localhost:5173".
     # "*" (the default) is fine for local dev only — a split-origin deploy
