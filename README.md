@@ -12,7 +12,6 @@
 ![Qdrant](https://img.shields.io/badge/Qdrant-vector%20search-DC244C)
 
 [Live app](https://campus-brain-inky.vercel.app) ·
-[Screenshots](#screenshots) ·
 [Features](#features) ·
 [How it works](#how-it-works) ·
 [Getting started](#getting-started) ·
@@ -22,52 +21,11 @@
 
 </div>
 
-> **About the screenshots.** They show the real frontend with a **fictional institution** ("Northfield Institute of Technology"). The documents, answers and numbers are **scripted sample data**, not output from a live model or a real institution's files. The live deployment serves Sitare University.
+> **About the screenshot.** It shows the real frontend with a **fictional institution** ("Northfield Institute of Technology"). The documents, answers and numbers are **scripted sample data**, not output from a live model or a real institution's files. The live deployment serves Sitare University.
 
 ## Overview
 
 College information lives in scattered PDFs, slide decks and spreadsheets, and students end up hunting through them for one answer. CampusBrain ingests those files (with OCR for scanned pages), indexes them per organization, and answers questions using hybrid retrieval (vector + keyword search) and a Gemini model. Every answer cites its sources, and if nothing relevant is retrieved the system refuses instead of guessing. Each organization's documents live in their own vector collection, so tenants never see each other's content.
-
-## Screenshots
-
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <a href="docs/screenshots/chat-welcome.png"><img src="docs/screenshots/chat-welcome.png" alt="Welcome screen with suggested questions" width="100%" /></a>
-      <br/><b>Public chat</b><br/>
-      No account needed. Each organization gets its own URL and suggested starter questions.
-    </td>
-    <td width="50%" valign="top">
-      <a href="docs/screenshots/chat-refusal.png"><img src="docs/screenshots/chat-refusal.png" alt="The assistant refusing an off-topic question" width="100%" /></a>
-      <br/><b>It refuses instead of guessing</b><br/>
-      When the closest passage scores below the relevance threshold, the model is not asked to answer, and the UI shows the score and the threshold.
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <a href="docs/screenshots/chat-dark.png"><img src="docs/screenshots/chat-dark.png" alt="Dark theme" width="100%" /></a>
-      <br/><b>Light and dark themes</b><br/>
-      Keyboard shortcuts, a command palette and conversation history stored in the browser.
-    </td>
-    <td width="50%" valign="top">
-      <a href="docs/screenshots/admin-upload.png"><img src="docs/screenshots/admin-upload.png" alt="Admin upload page with document processing statuses" width="100%" /></a>
-      <br/><b>Admin: upload documents</b><br/>
-      Drag and drop several files. Each one moves through pending, processing and processed (or failed) as the background worker ingests it.
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <a href="docs/screenshots/admin-login.png"><img src="docs/screenshots/admin-login.png" alt="Admin sign-in" width="100%" /></a>
-      <br/><b>Admin sign-in</b><br/>
-      JWT login with admin and super-admin roles. There is no public sign-up.
-    </td>
-    <td width="50%" valign="top">
-      <a href="docs/screenshots/mobile.png"><img src="docs/screenshots/mobile.png" alt="Mobile layout" width="100%" /></a>
-      <br/><b>Mobile</b><br/>
-      Responsive layout, installable as a PWA.
-    </td>
-  </tr>
-</table>
 
 ## Features
 
