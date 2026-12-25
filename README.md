@@ -223,3 +223,7 @@ resources/           sample corpus used for testing retrieval
 ```
 
 Design and planning docs are in the repo root: [PRD](prd.md), [Architecture](Articheture.md), [Documentation](DOCUMENTATION.md), [Diagrams](DIAGRAMS.md), [Roadmap](Roadmap.md), [Engineering roadmap](ENGINEERING_ROADMAP.md), [Development strategy](DEVELOPMENT_STRATEGY.md), [Operations runbook](OPERATIONS_RUNBOOK.md).
+
+## License
+
+[MIT](LICENSE)
